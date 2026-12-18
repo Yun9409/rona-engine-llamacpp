@@ -1,0 +1,45 @@
+name: Build & Release rona-engine-llamacpp (ARM64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.1)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-llamacpp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/local/lib/android/sdk/ndk/25.* /usr/local/lib/android/sdk/ndk/26.* || true
+      - name: Setup Android NDK & Vulkan/SPIR-V headers
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK_DIR=$(find "$SDK_ROOT/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build zip patchelf libvulkan-dev vulkan-tools glslc glslang-tools spirv-headers || true
+          mkdir -p /tmp/vk-sdk
+          git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Headers.git /tmp/spirv-headers-src
+          cmake -S /tmp/spirv-headers-src -B /tmp/spirv-headers-src/build -DCMAKE_INSTALL_PREFIX=/tmp/vk-sdk
+          cmake --install /tmp/spirv-headers-src/build
+          git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git /tmp/vulkan-headers-src
+          cmake -S /tmp/vulkan-headers-src -B /tmp/vulkan-headers-src/build -DCMAKE_INSTALL_PREFIX=/tmp/vk-sdk
+          cmake --install /tmp/vulkan-headers-src/build
+      - name: Build ARM64 static 16KB-aligned llama-server & Hexagon HTP skeletons
+        run: bash scripts/build-llamacpp.sh dist/arm64-v8a
+      - name: Package & Publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          (cd dist/arm64-v8a && zip -q ../../rona-engine-llamacpp-arm64-v8a-${TAG}.zip libllama_server.so libggml-htp-v*.so)
+          sha256sum rona-engine-llamacpp-arm64-v8a-${TAG}.zip > SHA256SUMS.txt
+          gh release create "$TAG" rona-engine-llamacpp-arm64-v8a-${TAG}.zip SHA256SUMS.txt --title "rona-engine-llamacpp $TAG" --notes "ARM64 16KB-aligned llama.cpp prebuilt binaries with Hexagon NPU, Vulkan GPU, OpenCL, and CPU support." ||           gh release upload "$TAG" rona-engine-llamacpp-arm64-v8a-${TAG}.zip SHA256SUMS.txt --clobber
