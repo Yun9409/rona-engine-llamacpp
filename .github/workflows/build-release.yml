@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.1)'
+        description: 'Release tag (e.g. v1.0.2)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.0.2'
+      upstream_ref:
+        description: 'Upstream ggml-org/llama.cpp tag or branch (e.g. b13558)'
+        required: false
+        default: 'b13558'
 
 permissions:
   contents: write
@@ -34,35 +38,60 @@ jobs:
           cmake -S /tmp/vulkan-headers-src -B /tmp/vulkan-headers-src/build -DCMAKE_INSTALL_PREFIX=/tmp/vk-sdk
           cmake --install /tmp/vulkan-headers-src/build
       - name: Build ARM64 static 16KB-aligned llama-server & Hexagon HTP skeletons
+        env:
+          LLAMA_REF: ${{ inputs.upstream_ref || 'b13558' }}
         run: bash scripts/build-llamacpp.sh dist/arm64-v8a
       - name: Package & Publish Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
         run: |
+          set -a
           source /tmp/kora-versions.env || true
+          set +a
           (cd dist/arm64-v8a && zip -q ../../rona-engine-llamacpp-arm64-v8a-${TAG}.zip libllama_server.so libggml-htp-v*.so)
           python3 - << 'PY_MANIFEST'
           import hashlib, json, os, glob
-          tag = os.environ.get("TAG", "v1.0.1")
+          env_vals = {}
+          if os.path.isfile("/tmp/kora-versions.env"):
+              with open("/tmp/kora-versions.env", encoding="utf-8") as ef:
+                  for raw in ef:
+                      line = raw.strip()
+                      if not line or line.startswith("#"):
+                          continue
+                      if line.startswith("export "):
+                          line = line[len("export "):].strip()
+                      if "=" in line:
+                          k, v = line.split("=", 1)
+                          env_vals[k.strip()] = v.strip().strip('"').strip("'")
+          def get_meta(key):
+              return os.environ.get(key) or env_vals.get(key, "")
+          tag = os.environ.get("TAG", "v1.0.2")
           files = []
           for p in sorted(glob.glob("dist/arm64-v8a/*.so")):
               h = hashlib.sha256(open(p, "rb").read()).hexdigest()
               files.append({"name": os.path.basename(p), "size": os.path.getsize(p), "sha256": h})
+          upstream_sha = get_meta("LLAMA_SHA")
+          upstream_short = get_meta("LLAMA_SHORT")
+          upstream_date = get_meta("LLAMA_DATE")
+          assert upstream_sha and upstream_short and upstream_date, (
+              f"Missing upstream llama.cpp metadata: sha={upstream_sha!r}, short={upstream_short!r}, date={upstream_date!r}"
+          )
           meta = {
               "name": "rona-engine-llamacpp",
               "version": tag.lstrip("v"),
               "abi": "arm64-v8a",
               "upstream": {
-                  "sha": os.environ.get("LLAMA_SHA", ""),
-                  "shortSha": os.environ.get("LLAMA_SHORT", ""),
-                  "commitDate": os.environ.get("LLAMA_DATE", ""),
+                  "sha": upstream_sha,
+                  "shortSha": upstream_short,
+                  "commitDate": upstream_date,
               },
               "pageAlignmentBytes": 16384,
               "files": files,
           }
           with open("manifest.json", "w", encoding="utf-8") as f:
               json.dump(meta, f, indent=2)
+          print(json.dumps(meta, indent=2))
           PY_MANIFEST
           sha256sum rona-engine-llamacpp-arm64-v8a-${TAG}.zip manifest.json > SHA256SUMS.txt
           gh release create "$TAG" rona-engine-llamacpp-arm64-v8a-${TAG}.zip manifest.json SHA256SUMS.txt --title "rona-engine-llamacpp $TAG" --notes "ARM64 16KB-aligned llama.cpp prebuilt binaries with Hexagon NPU, Vulkan GPU, OpenCL, and CPU support." || \
