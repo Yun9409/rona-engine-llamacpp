@@ -4,8 +4,8 @@ OUT_DIR="${1:-dist/arm64-v8a}"
 mkdir -p "$OUT_DIR"
 
 mkdir -p /tmp/native-build "$OUT_DIR"
-# Baseline bump: upstream llama.cpp b13558 (Adreno 850 OpenCL improvements + b13555 q4_0 MUL_MAT -48 fix)
-LLAMA_REF="${LLAMA_REF:-b13558}"
+# Baseline bump: upstream llama.cpp b13604 (b13554~b13604 OpenCL Q4_0/Q8_0 views, MoE dp4a/warmup, Vulkan Xe FA & multi_add, fused op probe ACCEL)
+LLAMA_REF="${LLAMA_REF:-b13604}"
 git clone --depth 1 --branch "$LLAMA_REF" https://github.com/ggml-org/llama.cpp.git /tmp/native-build/llamacpp
 echo "Checked out llama.cpp ($LLAMA_REF): $(git -C /tmp/native-build/llamacpp log -1 --oneline)"
 # Patch htp-drv.cpp FastRPC fallback paths + unbuffered stderr/signal crash logger in llama-server
@@ -70,11 +70,21 @@ for srv_cand in [
             print(f"Patched {srv_cand} with unbuffered stdio + crash signal logger")
             break
 PY_LLAMA_PATCH
+export LLAMA_SHA="$(git -C /tmp/native-build/llamacpp rev-parse HEAD)"
+export LLAMA_SHORT="$(git -C /tmp/native-build/llamacpp rev-parse --short HEAD)"
+export LLAMA_DATE="$(git -C /tmp/native-build/llamacpp log -1 --format=%cI)"
 {
-  echo "export LLAMA_SHA=$(git -C /tmp/native-build/llamacpp rev-parse HEAD)"
-  echo "export LLAMA_SHORT=$(git -C /tmp/native-build/llamacpp rev-parse --short HEAD)"
-  echo "export LLAMA_DATE=$(git -C /tmp/native-build/llamacpp log -1 --format=%cI)"
+  echo "export LLAMA_SHA=${LLAMA_SHA}"
+  echo "export LLAMA_SHORT=${LLAMA_SHORT}"
+  echo "export LLAMA_DATE=${LLAMA_DATE}"
 } > /tmp/kora-versions.env
+if [ -n "${GITHUB_ENV:-}" ]; then
+  {
+    echo "LLAMA_SHA=${LLAMA_SHA}"
+    echo "LLAMA_SHORT=${LLAMA_SHORT}"
+    echo "LLAMA_DATE=${LLAMA_DATE}"
+  } >> "$GITHUB_ENV"
+fi
 
 printf 'set(CMAKE_SYSTEM_NAME Linux)\nset(CMAKE_C_COMPILER /usr/bin/cc)\nset(CMAKE_CXX_COMPILER /usr/bin/c++)\n' > /tmp/host-toolchain.cmake
 

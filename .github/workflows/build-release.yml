@@ -1,16 +1,19 @@
 name: Build & Release rona-engine-llamacpp (ARM64)
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.2)'
+        description: 'Release tag (e.g. v1.0.3)'
         required: true
-        default: 'v1.0.2'
+        default: 'v1.0.3'
       upstream_ref:
-        description: 'Upstream ggml-org/llama.cpp tag or branch (e.g. b13558)'
+        description: 'Upstream ggml-org/llama.cpp tag or branch (e.g. b13604)'
         required: false
-        default: 'b13558'
+        default: 'b13604'
 
 permissions:
   contents: write
@@ -39,17 +42,17 @@ jobs:
           cmake --install /tmp/vulkan-headers-src/build
       - name: Build ARM64 static 16KB-aligned llama-server & Hexagon HTP skeletons
         env:
-          LLAMA_REF: ${{ inputs.upstream_ref || 'b13558' }}
+          LLAMA_REF: ${{ inputs.upstream_ref || 'b13604' }}
         run: bash scripts/build-llamacpp.sh dist/arm64-v8a
       - name: Package & Publish Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -a
           source /tmp/kora-versions.env || true
           set +a
-          (cd dist/arm64-v8a && zip -q ../../rona-engine-llamacpp-arm64-v8a-${TAG}.zip libllama_server.so libggml-htp-v*.so)
+          (cd dist/arm64-v8a && zip -q "../../rona-engine-llamacpp-arm64-v8a-${TAG}.zip" *.so)
           python3 - << 'PY_MANIFEST'
           import hashlib, json, os, glob
           env_vals = {}
@@ -66,7 +69,7 @@ jobs:
                           env_vals[k.strip()] = v.strip().strip('"').strip("'")
           def get_meta(key):
               return os.environ.get(key) or env_vals.get(key, "")
-          tag = os.environ.get("TAG", "v1.0.2")
+          tag = os.environ.get("TAG", "v1.0.3")
           files = []
           for p in sorted(glob.glob("dist/arm64-v8a/*.so")):
               h = hashlib.sha256(open(p, "rb").read()).hexdigest()
