@@ -7,13 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.3)'
+        description: 'Release tag (e.g. v1.0.4)'
         required: true
-        default: 'v1.0.3'
+        default: 'v1.0.4'
       upstream_ref:
-        description: 'Upstream ggml-org/llama.cpp tag or branch (e.g. b13604)'
+        description: 'Upstream ggml-org/llama.cpp tag or branch (e.g. b13733)'
         required: false
-        default: 'b13604'
+        default: 'b13733'
 
 permissions:
   contents: write
@@ -42,7 +42,7 @@ jobs:
           cmake --install /tmp/vulkan-headers-src/build
       - name: Build ARM64 static 16KB-aligned llama-server & Hexagon HTP skeletons
         env:
-          LLAMA_REF: ${{ inputs.upstream_ref || 'b13604' }}
+          LLAMA_REF: ${{ inputs.upstream_ref || 'b13733' }}
         run: bash scripts/build-llamacpp.sh dist/arm64-v8a
       - name: Package & Publish Release
         env:
@@ -69,7 +69,7 @@ jobs:
                           env_vals[k.strip()] = v.strip().strip('"').strip("'")
           def get_meta(key):
               return os.environ.get(key) or env_vals.get(key, "")
-          tag = os.environ.get("TAG", "v1.0.3")
+          tag = os.environ.get("TAG", "v1.0.4")
           files = []
           for p in sorted(glob.glob("dist/arm64-v8a/*.so")):
               h = hashlib.sha256(open(p, "rb").read()).hexdigest()

@@ -4,8 +4,8 @@ OUT_DIR="${1:-dist/arm64-v8a}"
 mkdir -p "$OUT_DIR"
 
 mkdir -p /tmp/native-build "$OUT_DIR"
-# Baseline bump: upstream llama.cpp b13604 (b13554~b13604 OpenCL Q4_0/Q8_0 views, MoE dp4a/warmup, Vulkan Xe FA & multi_add, fused op probe ACCEL)
-LLAMA_REF="${LLAMA_REF:-b13604}"
+# Baseline bump: upstream llama.cpp b13733 (b13701+: IQ4_NL Vulkan mmvq, Qualcomm GPU timeout split submission, Adreno 830 OpenCL q6_K fix)
+LLAMA_REF="${LLAMA_REF:-b13733}"
 git clone --depth 1 --branch "$LLAMA_REF" https://github.com/ggml-org/llama.cpp.git /tmp/native-build/llamacpp
 echo "Checked out llama.cpp ($LLAMA_REF): $(git -C /tmp/native-build/llamacpp log -1 --oneline)"
 # Patch htp-drv.cpp FastRPC fallback paths + unbuffered stderr/signal crash logger in llama-server
@@ -307,5 +307,34 @@ if readelf -d "$OUT_DIR"/libllama_server.so | grep -qE "libc\+\+_shared\.so|libO
   echo "ERROR: libllama_server.so unexpectedly depends on libc++_shared.so or libOpenCL.so"
   exit 1
 fi
+python3 - "$OUT_DIR" << 'PY_ALIGN'
+import glob, os, struct, sys
+out_dir = sys.argv[1]
+checked = 0
+for path in sorted(glob.glob(os.path.join(out_dir, "*.so"))):
+    name = os.path.basename(path)
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:4] != b"\x7fELF" or data[4] != 2:
+        if "libggml-htp" in name:
+            continue
+        raise SystemExit(f"ERROR: {name} is not ELF64")
+    e_machine = struct.unpack_from("<H", data, 18)[0]
+    if e_machine != 183:  # AArch64 only; skip Hexagon DSP ELFs
+        continue
+    e_phoff, = struct.unpack_from("<Q", data, 32)
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+    aligns = [
+        struct.unpack_from("<Q", data, e_phoff + i * e_phentsize + 48)[0]
+        for i in range(e_phnum)
+        if struct.unpack_from("<I", data, e_phoff + i * e_phentsize)[0] == 1
+    ]
+    bad = [hex(a) for a in aligns if a < 0x4000]
+    if not aligns or bad:
+        raise SystemExit(f"ERROR: {name} PT_LOAD align < 0x4000: {bad} (all={[hex(a) for a in aligns]})")
+    print(f"OK 16KB ELF64 verified: {name} PT_LOAD p_align={[hex(a) for a in aligns]}")
+    checked += 1
+assert checked >= 1, f"No AArch64 ELF64 .so verified in {out_dir}"
+PY_ALIGN
 sudo rm -rf /tmp/native-build/llamacpp || true
 df -h /
