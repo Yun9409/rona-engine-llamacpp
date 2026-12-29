@@ -154,17 +154,19 @@ if [ -n "$HEX_TOOLS" ] && [ -d "$HEX_TOOLS" ]; then
   EXTRA_HEX_FLAGS+=(-DHEXAGON_TOOLS_ROOT="$HEX_TOOLS")
 fi
 configure_npu_llama() {
-  local kleidi_flag="$1"
-  local ocl_arg="$2"
-  rm -rf build-sd-npu
-  cmake -S . -B build-sd-npu -G Ninja \
+  local build_dir="$1"
+  local arch_flags="$2"
+  local kleidi_flag="$3"
+  local ocl_arg="$4"
+  rm -rf "$build_dir"
+  cmake -S . -B "$build_dir" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI=arm64-v8a \
     -DANDROID_PLATFORM=android-28 \
     -DANDROID_STL=c++_static \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_C_FLAGS="-O3 -march=armv8.2-a+fp16+dotprod -D_GNU_SOURCE" \
-    -DCMAKE_CXX_FLAGS="-O3 -march=armv8.2-a+fp16+dotprod -D_GNU_SOURCE" \
+    -DCMAKE_C_FLAGS="-O3 ${arch_flags} -D_GNU_SOURCE" \
+    -DCMAKE_CXX_FLAGS="-O3 ${arch_flags} -D_GNU_SOURCE" \
     -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
     -DBUILD_SHARED_LIBS=OFF \
     -DGGML_STATIC=ON \
@@ -186,15 +188,24 @@ configure_npu_llama() {
     -DLLAMA_BUILD_TOOLS=ON \
     -DLLAMA_BUILD_SERVER=ON
 }
-if ! configure_npu_llama OFF "$OCL_FLAGS"; then
+# Baseline arm64-v8a binary MUST stay on armv8.2-a+fp16+dotprod (never force +i8mm globally) to prevent SIGILL on older ARMv8.2 devices.
+if ! configure_npu_llama build-sd-npu "-march=armv8.2-a+fp16+dotprod" OFF "$OCL_FLAGS"; then
   echo "CMake configure with OpenCL failed; retrying with GGML_OPENCL=OFF..."
-  configure_npu_llama OFF "-DGGML_OPENCL=OFF"
+  configure_npu_llama build-sd-npu "-march=armv8.2-a+fp16+dotprod" OFF "-DGGML_OPENCL=OFF"
 fi
 cmake --build build-sd-npu --target llama-server -j"$(nproc)"
 for T in $(ninja -C build-sd-npu -t targets all 2>/dev/null | cut -d: -f1 | grep -E '^(ggml-htp|htp-v)' | sort -u); do
   echo "Building Hexagon DSP skeleton target: $T"
   cmake --build build-sd-npu --target "$T" -j"$(nproc)" || true
 done
+# Runtime-dispatched +i8mm variant (loaded only after runtime /proc/cpuinfo verifies all cores support i8mm)
+if [ "${BUILD_I8MM_VARIANT:-1}" = "1" ]; then
+  if configure_npu_llama build-sd-npu-i8mm "-march=armv8.2-a+fp16+dotprod+i8mm" ON "$OCL_FLAGS" \
+    || configure_npu_llama build-sd-npu-i8mm "-march=armv8.2-a+fp16+dotprod+i8mm" OFF "$OCL_FLAGS" \
+    || configure_npu_llama build-sd-npu-i8mm "-march=armv8.2-a+fp16+dotprod+i8mm" OFF "-DGGML_OPENCL=OFF"; then
+    cmake --build build-sd-npu-i8mm --target llama-server -j"$(nproc)" || echo "Optional +i8mm NPU variant build failed (non-fatal)"
+  fi
+fi
 LLAMA_NPU_EOF
   OCL_MOUNT=()
   if [ -d /tmp/ocl-sdk/lib ]; then
@@ -228,6 +239,11 @@ if [ "$LLAMA_BUILT_HEXAGON" -eq 1 ]; then
   LLAMA_BUILD_DIR="/tmp/native-build/llamacpp/build-sd-npu"
   LLAMA_BIN=$(find "$LLAMA_BUILD_DIR/bin" -maxdepth 2 -type f -name "llama-server" | head -n 1)
   cp "$LLAMA_BIN" "$OUT_DIR"/libllama_server.so
+  LLAMA_I8MM_BIN=$(find /tmp/native-build/llamacpp/build-sd-npu-i8mm/bin -maxdepth 2 -type f -name "llama-server" 2>/dev/null | head -n 1 || true)
+  if [ -n "$LLAMA_I8MM_BIN" ] && [ -f "$LLAMA_I8MM_BIN" ]; then
+    cp "$LLAMA_I8MM_BIN" "$OUT_DIR"/libllama_server_i8mm.so
+    echo "Staged runtime-dispatched +i8mm binary: libllama_server_i8mm.so"
+  fi
   find "$LLAMA_BUILD_DIR" -type f -name "libggml-htp*.so*" ! -path "*/ship/*" ! -path "*/CMakeFiles/*" | while read -r HTP_SO; do
     CLEAN_HTP=$(basename "$HTP_SO" | sed -E 's/\.so(\.[0-9]+)+$/.so/')
     cp -f "$HTP_SO" "$OUT_DIR/$CLEAN_HTP"
@@ -240,17 +256,19 @@ else
     HOST_OCL_FLAGS="-DGGML_OPENCL=ON -DGGML_OPENCL_EMBED_KERNELS=ON -DGGML_OPENCL_USE_ADRENO_KERNELS=ON -DGGML_OPENCL_USE_ADRENO_BIN_KERNELS=ON -DGGML_OPENCL_ADRENO_BIN_KERNELS_FETCH=ON -DOpenCL_INCLUDE_DIR=/tmp/ocl-sdk/include -DOpenCL_LIBRARY=/tmp/ocl-sdk/lib/libOpenCL.a"
   fi
   configure_host_llama() {
-    local kleidi_flag="$1"
-    local ocl_arg="$2"
-    rm -rf /tmp/native-build/llamacpp/build
-    cmake -S /tmp/native-build/llamacpp -B /tmp/native-build/llamacpp/build -G Ninja \
+    local build_dir="$1"
+    local arch_flags="$2"
+    local kleidi_flag="$3"
+    local ocl_arg="$4"
+    rm -rf "$build_dir"
+    cmake -S /tmp/native-build/llamacpp -B "$build_dir" -G Ninja \
       -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
       -DANDROID_ABI=arm64-v8a \
       -DANDROID_PLATFORM=android-28 \
       -DANDROID_STL=c++_static \
       -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_C_FLAGS="-O3 -march=armv8.2-a+fp16+dotprod" \
-      -DCMAKE_CXX_FLAGS="-O3 -march=armv8.2-a+fp16+dotprod" \
+      -DCMAKE_C_FLAGS="-O3 ${arch_flags}" \
+      -DCMAKE_CXX_FLAGS="-O3 ${arch_flags}" \
       -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
       -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH \
       -DBUILD_SHARED_LIBS=OFF \
@@ -275,12 +293,25 @@ else
       -DLLAMA_BUILD_TOOLS=ON \
       -DLLAMA_BUILD_SERVER=ON
   }
-  if ! configure_host_llama OFF "$HOST_OCL_FLAGS"; then
-    configure_host_llama OFF "-DGGML_OPENCL=OFF"
+  if ! configure_host_llama /tmp/native-build/llamacpp/build "-march=armv8.2-a+fp16+dotprod" OFF "$HOST_OCL_FLAGS"; then
+    configure_host_llama /tmp/native-build/llamacpp/build "-march=armv8.2-a+fp16+dotprod" OFF "-DGGML_OPENCL=OFF"
   fi
   cmake --build /tmp/native-build/llamacpp/build --target llama-server -j"$(nproc)"
   LLAMA_BIN=$(find /tmp/native-build/llamacpp/build/bin -maxdepth 2 -type f -name "llama-server" | head -n 1)
   cp "$LLAMA_BIN" "$OUT_DIR"/libllama_server.so
+  if [ "${BUILD_I8MM_VARIANT:-1}" = "1" ]; then
+    if configure_host_llama /tmp/native-build/llamacpp/build-i8mm "-march=armv8.2-a+fp16+dotprod+i8mm" ON "$HOST_OCL_FLAGS" \
+      || configure_host_llama /tmp/native-build/llamacpp/build-i8mm "-march=armv8.2-a+fp16+dotprod+i8mm" OFF "$HOST_OCL_FLAGS" \
+      || configure_host_llama /tmp/native-build/llamacpp/build-i8mm "-march=armv8.2-a+fp16+dotprod+i8mm" OFF "-DGGML_OPENCL=OFF"; then
+      if cmake --build /tmp/native-build/llamacpp/build-i8mm --target llama-server -j"$(nproc)"; then
+        LLAMA_I8MM_BIN=$(find /tmp/native-build/llamacpp/build-i8mm/bin -maxdepth 2 -type f -name "llama-server" 2>/dev/null | head -n 1 || true)
+        if [ -n "$LLAMA_I8MM_BIN" ] && [ -f "$LLAMA_I8MM_BIN" ]; then
+          cp "$LLAMA_I8MM_BIN" "$OUT_DIR"/libllama_server_i8mm.so
+          echo "Staged runtime-dispatched +i8mm binary: libllama_server_i8mm.so"
+        fi
+      fi
+    fi
+  fi
 fi
 
 # Stage optional Qualcomm Adreno A8X OpenCL binary kernel library (dlopen-loaded) only when 16KB-page aligned
@@ -296,17 +327,22 @@ fi
 
 STRIP_BIN=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -name llvm-strip | head -n 1)
 if [ -n "$STRIP_BIN" ]; then
-  "$STRIP_BIN" "$OUT_DIR"/libllama_server.so || true
+  for LLAMA_SO in "$OUT_DIR"/libllama_server*.so; do
+    [ -f "$LLAMA_SO" ] && "$STRIP_BIN" "$LLAMA_SO" || true
+  done
 fi
 echo "=== Verifying llama.cpp static ELF dynamic links & 16KB page alignment ==="
-readelf -d "$OUT_DIR"/libllama_server.so | grep NEEDED || true
-readelf -lW "$OUT_DIR"/libllama_server.so | grep -E "LOAD|GNU_RELRO" || true
+for LLAMA_SO in "$OUT_DIR"/libllama_server*.so; do
+  [ -f "$LLAMA_SO" ] || continue
+  readelf -d "$LLAMA_SO" | grep NEEDED || true
+  readelf -lW "$LLAMA_SO" | grep -E "LOAD|GNU_RELRO" || true
+  readelf -d "$LLAMA_SO" | grep -q "libvulkan.so"
+  if readelf -d "$LLAMA_SO" | grep -qE "libc\+\+_shared\.so|libOpenCL\.so"; then
+    echo "ERROR: $(basename "$LLAMA_SO") unexpectedly depends on libc++_shared.so or libOpenCL.so"
+    exit 1
+  fi
+done
 ls -lh "$OUT_DIR"/
-readelf -d "$OUT_DIR"/libllama_server.so | grep -q "libvulkan.so"
-if readelf -d "$OUT_DIR"/libllama_server.so | grep -qE "libc\+\+_shared\.so|libOpenCL\.so"; then
-  echo "ERROR: libllama_server.so unexpectedly depends on libc++_shared.so or libOpenCL.so"
-  exit 1
-fi
 python3 - "$OUT_DIR" << 'PY_ALIGN'
 import glob, os, struct, sys
 out_dir = sys.argv[1]
